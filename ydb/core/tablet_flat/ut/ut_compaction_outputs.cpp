@@ -60,7 +60,7 @@ namespace {
             Table.Rooms[ColdTier].Main = 5;
             Table.Rooms[ColdTier].Outer = 6;
             Table.Rooms[ColdTier].Blobs = {7, 8};
-            auto& cold = Table.Families[ColdTier] = TScheme::TFamily(true);
+            auto& cold = Table.Families.emplace(ColdTier, TScheme::TFamily(true)).first->second;
             cold.Room = ColdTier;
             cold.Codec = NPage::ECodec::LZ4;
             cold.Small = 64;
@@ -69,7 +69,7 @@ namespace {
             Table.Rooms[ArchiveTier].Main = 9;
             Table.Rooms[ArchiveTier].Outer = 10;
             Table.Rooms[ArchiveTier].Blobs = {11};
-            auto& archive = Table.Families[ArchiveTier] = TScheme::TFamily(true);
+            auto& archive = Table.Families.emplace(ArchiveTier, TScheme::TFamily(true)).first->second;
             archive.Room = ArchiveTier;
 
             auto policy = NLocalDb::CreateDefaultUserTablePolicy();
@@ -682,6 +682,8 @@ namespace {
 Y_UNIT_TEST_SUITE(TCompactionOutputConfigTest) {
     Y_UNIT_TEST(RegularDefaultPreservesColumnFamilies) {
         TOutputConfigFixture env;
+        env.Table.Families[0].KeyIndexInDescriptor = true;
+        env.Table.Families[0].GroupIndexesInDescriptor = true;
         TCompactCfg conf(MakeHolder<TCompactionParams>());
         UNIT_ASSERT(conf.Params->Mode == TCompactionParams::EMode::Regular);
         env.Prepare(conf);
@@ -703,6 +705,8 @@ Y_UNIT_TEST_SUITE(TCompactionOutputConfigTest) {
         UNIT_ASSERT_VALUES_EQUAL(ui32(output.Writer.OuterChannel), 2);
         UNIT_ASSERT(output.Writer.BlobsChannels == TVector<ui8>{3});
         UNIT_ASSERT(!output.Layout.Layout.SeparateDescriptorCollection);
+        UNIT_ASSERT(output.Layout.Layout.KeyIndexInDescriptor);
+        UNIT_ASSERT(output.Layout.Layout.GroupIndexesInDescriptor);
     }
 
     Y_UNIT_TEST(RegularColdUsesASingleTierOutput) {
