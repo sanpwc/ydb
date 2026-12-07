@@ -2651,6 +2651,9 @@ void TTableInfo::CopyPartitioning(TVector<TTableShardInfo>&& newPartitioning) {
     // (our only caller) asserts every dst shard has TabletID == InvalidTabletId.
     Y_ABORT_UNLESS(Stats.Aggregated.RowCount == 0 && Stats.Aggregated.DataSize == 0);
     Stats.PartitionStats.clear();
+    Stats.ShardsWithTierStats = 0;
+    Stats.Aggregated.TierStats.clear();
+    Stats.Aggregated.TierKeyMovement = {};
     Stats.UpdatedStats.clear();
     // New physical shard IDs: any history copied from the source table is keyed by stale
     // shard idxs and must be dropped to keep PartitionSplitMergeStates keys subset of PartitionStats keys.
@@ -3046,6 +3049,23 @@ void TTableInfo::VerifyConsistency() const {
     LastVerifyConsistencyTime = ui64(1e9 * cpuTimer.PassedReset());
 }
 
+void TTableAggregatedStats::SubtractTierStats(const NTable::TTierStats& shard) {
+    if (shard.empty()) {
+        return;
+    }
+    --ShardsWithTierStats;
+    auto& total = Aggregated.TierStats;
+    for (const auto& [id, stats] : shard) {
+        if (auto it = total.find(id); it != total.end()) {
+            it->second.DataSize -= Min(it->second.DataSize, stats.DataSize);
+            it->second.RowCount -= Min(it->second.RowCount, stats.RowCount);
+            if (!it->second.DataSize && !it->second.RowCount) {
+                total.erase(it);
+            }
+        }
+    }
+}
+
 void TTableAggregatedStats::RemoveShardStats(const TVector<TShardIdx>& keys, TInstant now) {
     auto saturating_sub = [](ui64& value, const ui64 delta) {
         value = ((value > delta) ? value - delta : 0);
@@ -3057,6 +3077,7 @@ void TTableAggregatedStats::RemoveShardStats(const TVector<TShardIdx>& keys, TIn
             continue;
         }
         const TPartitionStats& s = it->second;
+        SubtractTierStats(s.TierStats);
         saturating_sub(Aggregated.RowCount, s.RowCount);
         saturating_sub(Aggregated.DataSize, s.DataSize);
         saturating_sub(Aggregated.IndexSize, s.IndexSize);
@@ -3116,6 +3137,7 @@ bool TTableAggregatedStats::UpdateShardStats(TDiskSpaceUsageDelta* diskSpaceUsag
         oldStats.RowReads = 0;
         oldStats.RangeReads = 0;
         oldStats.RangeReadRows = 0;
+        oldStats.TierKeyMovement = {};
     }
 
     // disk space related stuff
@@ -3167,6 +3189,14 @@ bool TTableAggregatedStats::UpdateShardStats(TDiskSpaceUsageDelta* diskSpaceUsag
         r.IndexSize += delta.IndexSize;
     }
 
+    SubtractTierStats(oldStats.TierStats);
+    if (!newStats.TierStats.empty()) {
+        ++ShardsWithTierStats;
+    }
+    for (const auto& [id, stats] : newStats.TierStats) {
+        Aggregated.TierStats[id] += stats;
+    }
+
     Aggregated.RowCount += (newStats.RowCount - oldStats.RowCount);
     Aggregated.ByKeyFilterSize += (newStats.ByKeyFilterSize - oldStats.ByKeyFilterSize);
     Aggregated.LastAccessTime = Max(Aggregated.LastAccessTime, newStats.LastAccessTime);
@@ -3182,6 +3212,8 @@ bool TTableAggregatedStats::UpdateShardStats(TDiskSpaceUsageDelta* diskSpaceUsag
     Aggregated.RowReads += (newStats.RowReads - oldStats.RowReads);
     Aggregated.RangeReads += (newStats.RangeReads - oldStats.RangeReads);
     Aggregated.RangeReadRows += (newStats.RangeReadRows - oldStats.RangeReadRows);
+    Aggregated.TierKeyMovement.Moved += newStats.TierKeyMovement.Moved - oldStats.TierKeyMovement.Moved;
+    Aggregated.TierKeyMovement.Stayed += newStats.TierKeyMovement.Stayed - oldStats.TierKeyMovement.Stayed;
 
     i64 cpuUsageDelta = newStats.GetCurrentRawCpuUsage() - oldStats.GetCurrentRawCpuUsage();
     i64 prevCpuUsage = Aggregated.GetCurrentRawCpuUsage();
