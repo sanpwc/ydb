@@ -1046,13 +1046,20 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
     }
 
     if (op.HasTTLSettings()) {
-        if (static_cast<ui64>(op.GetTTLSettings().GetEnabled().TiersSize()) > limits.GetMaxTieringRules()) {
+        const auto& ttl = op.GetTTLSettings();
+        // Enabled TTL without explicit actions is the legacy form of DELETE.
+        ui64 ruleCount = ttl.HasEnabled() ? Max<ui64>(1, ttl.GetEnabled().TiersSize()) : 0;
+        const auto& policy = op.GetPartitionConfig().GetTieringPolicy();
+        if ((tieringPolicySpecified || changesTieringPolicy) && policy.GetFromTTL()) {
+            ruleCount += policy.RulesSize();
+        }
+        if (ruleCount > limits.GetMaxTieringRules()) {
             errStr = TStringBuilder() << "Too many TTL rules"
-                << ": requested: " << op.GetTTLSettings().GetEnabled().TiersSize()
+                << ": requested: " << ruleCount
                 << ". Limit: " << limits.GetMaxTieringRules();
             return nullptr;
         }
-        if (IsDeleteTtlEnabled(op.GetTTLSettings())) {
+        if (IsDeleteTtlEnabled(ttl)) {
             for (const auto& indexDescription : op.GetTableIndexes()) {
                 if (!DoesIndexSupportTTL(indexDescription.GetType())) {
                     errStr = TStringBuilder() << "Table with " << indexDescription.GetType() << " index doesn't support TTL";
@@ -1061,16 +1068,15 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             }
         }
 
-        const auto& ttl = op.GetTTLSettings();
-
         if (!ValidateTtlSettings(ttl, sourceColumns, alterData->Columns,
                 colName2Id, subDomain, featureFlags.DisablePgCompatibility, featureFlags.EnableDataTiering, errStr)) {
             return nullptr;
         }
 
         if (source && source->PartitionConfig().HasTieringPolicy()) {
-            const bool hadMoveActions = AnyOf(source->TTLSettings().GetEnabled().GetTiers(),
-                [](const auto& tier) { return tier.HasMoveToTier(); });
+            const bool hadMoveActions = source->PartitionConfig().GetTieringPolicy().GetFromTTL()
+                || AnyOf(source->TTLSettings().GetEnabled().GetTiers(),
+                    [](const auto& tier) { return tier.HasMoveToTier(); });
             const bool hasMoveActions = AnyOf(ttl.GetEnabled().GetTiers(),
                 [](const auto& tier) { return tier.HasMoveToTier(); });
             if (hadMoveActions && !hasMoveActions && !tieringPolicySpecified && !changesTieringPolicy) {
@@ -1082,7 +1088,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
     }
 
     if (!PrepareTieringPolicy(alterData->PartitionConfigFull(), op.HasTTLSettings() ? &op.GetTTLSettings() : nullptr,
-            tieringPolicySpecified || changesTieringPolicy, limits, sourceColumns,
+            tieringPolicySpecified || changesTieringPolicy, featureFlags.DisablePgCompatibility, limits, sourceColumns,
             alterData->Columns, colName2Id, errStr)) {
         return nullptr;
     }
