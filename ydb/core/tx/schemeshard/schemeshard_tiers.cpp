@@ -1,6 +1,5 @@
 #include "schemeshard_row_tiers.h"
 #include "schemeshard_info_types.h"
-#include "common/validation.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/localdb.h>
@@ -29,7 +28,7 @@ bool ValidateColumnCodecLevel(EColumnCodec codec, i32 level, TString& errDescr) 
 namespace {
 
 bool ResolveTieringPolicy(TTieringPolicySettings& proto, const TPartitionConfig& config,
-        const TSchemeLimits& limits,
+        const TSchemeLimits& limits, bool disablePgCompatibility,
         const TMap<ui32, TTableInfo::TColumn>& sourceColumns,
         const TMap<ui32, TTableInfo::TColumn>& alterColumns,
         const THashMap<TString, ui32>& colName2Id, TString& errDescr) {
@@ -71,15 +70,18 @@ bool ResolveTieringPolicy(TTieringPolicySettings& proto, const TPartitionConfig&
         errDescr = "Generated columns cannot be used by a tiering policy";
         return false;
     }
-    if (!NValidation::TTTLValidator::ValidateUnit(column->PType, proto.GetUnit(), errDescr)) {
+    if (!ValidateTtlColumnType(*column, proto.GetUnit(), disablePgCompatibility, errDescr)) {
         return false;
     }
 
     THashMap<TString, ui32> tierIds;
+    THashMap<TString, ui32> externalTierIds;
     THashSet<ui32> namedTierIds;
     for (const auto& tier : config.GetTiers()) {
         const auto& family = tier.GetFamily();
-        if (!tier.HasExternalDataSourceId()) {
+        if (tier.HasExternalDataSourceId()) {
+            externalTierIds.emplace(family.GetName(), family.GetId());
+        } else {
             tierIds.emplace(family.GetName(), family.GetId());
         }
         namedTierIds.insert(family.GetId());
@@ -89,7 +91,19 @@ bool ResolveTieringPolicy(TTieringPolicySettings& proto, const TPartitionConfig&
         boundTierIds.insert(generation.GetTierId());
     }
     for (auto& rule : *proto.MutableRules()) {
-        if (rule.HasTierName()) {
+        if (rule.HasExternalDataSource()) {
+            if (rule.HasTierName() || rule.HasTierId()) {
+                errDescr = "A tiering rule cannot target both a named tier and an external data source";
+                return false;
+            }
+            const auto* tierId = externalTierIds.FindPtr(ExternalTierName(rule.GetExternalDataSource()));
+            if (!tierId) {
+                errDescr = "Missing external data source binding for TTL";
+                return false;
+            }
+            rule.SetTierId(*tierId);
+            rule.ClearExternalDataSource();
+        } else if (rule.HasTierName()) {
             const auto* tierId = tierIds.FindPtr(rule.GetTierName());
             if (!tierId) {
                 errDescr = TStringBuilder() << "Unknown tier '" << rule.GetTierName() << "'";
@@ -187,7 +201,7 @@ bool ApplyDefaultTier(TPartitionConfig& result, const TPartitionConfig& changes,
 } // namespace
 
 bool PrepareTieringPolicy(TPartitionConfig& config, const TTTLSettings* ttl,
-        bool tieringPolicySpecified, const TSchemeLimits& limits,
+        bool tieringPolicySpecified, bool disablePgCompatibility, const TSchemeLimits& limits,
         const TMap<ui32, TTableInfo::TColumn>& sourceColumns,
         const TMap<ui32, TTableInfo::TColumn>& alterColumns,
         const THashMap<TString, ui32>& colName2Id, TString& errDescr) {
@@ -209,16 +223,7 @@ bool PrepareTieringPolicy(TPartitionConfig& config, const TTTLSettings* ttl,
             }
             auto* rule = fromTtl.AddRules();
             if (it->HasEvictToExternalStorage()) {
-                const auto name = ExternalTierName(it->GetEvictToExternalStorage().GetStorage());
-                const auto& tiers = config.GetTiers();
-                const auto binding = FindIf(tiers, [&](const auto& tier) {
-                    return tier.HasExternalDataSourceId() && tier.GetFamily().GetName() == name;
-                });
-                if (binding == tiers.end()) {
-                    errDescr = "Missing external data source binding for TTL";
-                    return false;
-                }
-                rule->SetTierId(binding->GetFamily().GetId());
+                rule->SetExternalDataSource(it->GetEvictToExternalStorage().GetStorage());
             } else {
                 rule->SetTierName(it->GetMoveToTier().GetTierName());
             }
@@ -227,11 +232,13 @@ bool PrepareTieringPolicy(TPartitionConfig& config, const TTTLSettings* ttl,
             range->SetToInclusive(true);
         }
         if (fromTtl.RulesSize()) {
-            if (!ResolveTieringPolicy(fromTtl, config, limits, sourceColumns, alterColumns, colName2Id, errDescr)) {
+            if (!ResolveTieringPolicy(fromTtl, config, limits, disablePgCompatibility,
+                    sourceColumns, alterColumns, colName2Id, errDescr)) {
                 return false;
             }
             if (config.HasTieringPolicy() && tieringPolicySpecified) {
-                if (!ResolveTieringPolicy(policy, config, limits, sourceColumns, alterColumns, colName2Id, errDescr)) {
+                if (!ResolveTieringPolicy(policy, config, limits, disablePgCompatibility,
+                        sourceColumns, alterColumns, colName2Id, errDescr)) {
                     return false;
                 }
                 if (NTable::TieringPolicyFromProto(policy) != NTable::TieringPolicyFromProto(fromTtl)) {
@@ -244,7 +251,8 @@ bool PrepareTieringPolicy(TPartitionConfig& config, const TTTLSettings* ttl,
         }
     }
     if (config.HasTieringPolicy() || policy.RulesSize()) {
-        if (!resolved && !ResolveTieringPolicy(policy, config, limits, sourceColumns, alterColumns, colName2Id, errDescr)) {
+        if (!resolved && !ResolveTieringPolicy(policy, config, limits, tieringPolicySpecified && disablePgCompatibility,
+                sourceColumns, alterColumns, colName2Id, errDescr)) {
             return false;
         }
         config.MutableTieringPolicy()->CopyFrom(policy);

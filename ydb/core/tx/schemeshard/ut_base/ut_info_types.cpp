@@ -1,6 +1,7 @@
 #include <ydb/core/base/domain.h>
 #include <ydb/core/tx/schemeshard/schemeshard_info_types.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
+#include <ydb/core/tx/schemeshard/schemeshard_row_tiers.h>
 #include <ydb/core/tx/schemeshard/index/index_build_info.h>
 #include <ydb/core/tx/schemeshard/index/index_utils.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
@@ -912,6 +913,59 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
         UNIT_ASSERT(!deletionOnly->PartitionConfigFull().HasTieringPolicy());
     }
 
+    Y_UNIT_TEST(AbsoluteTtlRuleLimitIncludesDeleteOnCreateAndAlter) {
+        TTieringPolicyTestEnv env;
+        env.Limits.MaxTiers = 2;
+        auto table = MakeTieringPolicyTable();
+        auto* policy = table.MutablePartitionConfig()->MutableTieringPolicy();
+        policy->SetFromTTL(true);
+        policy->ClearRules();
+        const auto addMove = [&] {
+            const auto start = 2 * policy->RulesSize();
+            auto* rule = policy->AddRules();
+            rule->SetTierName("warm");
+            auto* range = rule->AddRanges();
+            range->MutableFrom()->SetAbsoluteMicros(start);
+            range->MutableTo()->SetAbsoluteMicros(start + 1);
+        };
+        auto* ttl = table.MutableTTLSettings()->MutableEnabled();
+        ttl->SetColumnName("created");
+        auto* deletion = ttl->AddTiers();
+        deletion->SetApplyAfterSeconds(3600);
+        deletion->MutableDelete();
+        addMove();
+        addMove();
+        auto prepared = env.Prepare(table);
+        UNIT_ASSERT_C(prepared, env.Error);
+        TTableInfo::TPtr source(new TTableInfo(std::move(*prepared)));
+
+        addMove();
+        UNIT_ASSERT(!env.Prepare(table));
+        UNIT_ASSERT_VALUES_EQUAL(env.Error, "Too many TTL rules: requested: 4. Limit: 3");
+        NKikimrSchemeOp::TTableDescription alter;
+        alter.SetName("Table");
+        alter.MutableTTLSettings()->CopyFrom(table.GetTTLSettings());
+        alter.MutablePartitionConfig()->MutableTieringPolicy()->CopyFrom(*policy);
+        UNIT_ASSERT(!env.Prepare(alter, source));
+        UNIT_ASSERT_VALUES_EQUAL(env.Error, "Too many TTL rules: requested: 4. Limit: 3");
+        alter.MutableTTLSettings()->MutableDisabled();
+        UNIT_ASSERT_C(env.Prepare(alter, source), env.Error);
+
+        // A directly configured cooling policy has its own rule limit.
+        policy->ClearFromTTL();
+        UNIT_ASSERT_C(env.Prepare(table), env.Error);
+
+        // Replacing an absolute policy with relative actions only counts the new actions.
+        alter.ClearPartitionConfig();
+        auto* relative = alter.MutableTTLSettings()->MutableEnabled();
+        relative->SetColumnName("created");
+        auto* move = relative->AddTiers();
+        move->SetApplyAfterSeconds(600);
+        move->MutableMoveToTier()->SetTierName("warm");
+        relative->AddTiers()->CopyFrom(*deletion);
+        UNIT_ASSERT_C(env.Prepare(alter, source), env.Error);
+    }
+
     Y_UNIT_TEST(TieringPolicyResolvesRelativeNames) {
         TTieringPolicyTestEnv env;
         const auto prepared = env.Prepare(MakeTieringPolicyTable());
@@ -958,6 +1012,57 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
         expected.MutableRules(1)->ClearTierName();
         expected.MutableRules(1)->SetTierId(42);
         UNIT_ASSERT_VALUES_EQUAL(actual.DebugString(), expected.DebugString());
+    }
+
+    Y_UNIT_TEST(RelativeAndAbsoluteActionsResolveTheSameExternalTier) {
+        TTieringPolicyTestEnv env;
+        auto table = MakeTieringPolicyTable();
+        const auto initial = env.Prepare(table);
+        UNIT_ASSERT_C(initial, env.Error);
+        auto& config = *table.MutablePartitionConfig();
+        config.CopyFrom(initial->PartitionConfigFull());
+        // PrepareCompiled receives the implicit tier after EDS provisioning.
+        const TString path = "/MyRoot/eds";
+        auto* archive = config.MutableTiers(1);
+        archive->MutableFamily()->SetName(ExternalTierName(path));
+        TPathId(1, 23).ToProto(archive->MutableExternalDataSourceId());
+        config.ClearTieringPolicy();
+        auto* ttl = table.MutableTTLSettings()->MutableEnabled();
+        ttl->SetColumnName("created");
+        auto* warm = ttl->AddTiers();
+        warm->SetApplyAfterSeconds(60);
+        warm->MutableMoveToTier()->SetTierName("warm");
+        auto* cold = ttl->AddTiers();
+        cold->SetApplyAfterSeconds(3600);
+        cold->MutableEvictToExternalStorage()->SetStorage(path);
+        const auto checkResolved = [&](const auto& result) {
+            UNIT_ASSERT_C(result, env.Error);
+            const auto& policy = result->PartitionConfigFull().GetTieringPolicy();
+            UNIT_ASSERT_VALUES_EQUAL(policy.GetRules(0).GetTierId(), 7u);
+            UNIT_ASSERT_VALUES_EQUAL(policy.GetRules(1).GetTierId(), 42u);
+            UNIT_ASSERT(!policy.GetRules(0).HasExternalDataSource());
+        };
+        checkResolved(env.PrepareCompiled(table));
+
+        table.MutableTTLSettings()->MutableDisabled();
+        auto* policy = config.MutableTieringPolicy();
+        policy->SetFromTTL(true);
+        policy->SetColumnName("created");
+        auto* external = policy->AddRules();
+        external->SetExternalDataSource(path);
+        external->AddRanges()->MutableTo()->SetAbsoluteMicros(100);
+        auto* local = policy->AddRules();
+        local->SetTierName("warm");
+        local->AddRanges()->MutableFrom()->SetAbsoluteMicros(100);
+        checkResolved(env.PrepareCompiled(table));
+
+        external->SetTierName("warm");
+        UNIT_ASSERT(!env.PrepareCompiled(table));
+        UNIT_ASSERT_STRING_CONTAINS(env.Error, "cannot target both");
+        external->ClearTierName();
+        external->SetExternalDataSource("/MyRoot/other");
+        UNIT_ASSERT(!env.PrepareCompiled(table));
+        UNIT_ASSERT_STRING_CONTAINS(env.Error, "Missing external data source binding");
     }
 
     Y_UNIT_TEST(TieringPolicyRejectsMalformedRangesAndReferences) {

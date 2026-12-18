@@ -343,6 +343,8 @@ message TTierRuleSettings {
     optional uint32 TierId = 1;
     repeated TTierRangeSettings Ranges = 2;
     optional string TierName = 3; // Request-only, resolved by SchemeShard.
+    // Request-only path. SchemeShard resolves it to an implicit tier after checking EDS access.
+    optional string ExternalDataSource = 4;
 }
 
 message TTieringPolicySettings {
@@ -350,6 +352,9 @@ message TTieringPolicySettings {
     optional TTTLSettings.EUnit Unit = 2;
     repeated TTierRuleSettings Rules = 3;
     optional string ColumnName = 4; // Request-only, resolved by SchemeShard.
+    // Absolute cooling rules compiled from TTL are stored separately from DELETE.
+    // Retain their origin so ALTER/RESET cannot implicitly discard them.
+    optional bool FromTTL = 5 [default = false];
 }
 
 // One async replication changefeed instance. A recreated feed keeps its name, not its version.

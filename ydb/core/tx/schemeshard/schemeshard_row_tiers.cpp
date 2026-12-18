@@ -129,8 +129,13 @@ bool PrepareRowExternalTiers(const TPath& table, TTableDescription& description,
             return false;
         }
     }
+    // Relative actions are kept in TTL, absolute ranges in the partition policy.
+    // Only consult the current request, never re-provision inherited bindings.
     const auto& ttl = description.GetTTLSettings().GetEnabled();
-    if (!AnyOf(ttl.GetTiers(), [](const auto& action) { return action.HasEvictToExternalStorage(); })) {
+    const auto& policy = description.GetPartitionConfig().GetTieringPolicy();
+    const bool externalActions = AnyOf(ttl.GetTiers(), [](const auto& action) { return action.HasEvictToExternalStorage(); });
+    const bool externalRanges = AnyOf(policy.GetRules(), [](const auto& rule) { return rule.HasExternalDataSource(); });
+    if (!externalActions && !externalRanges) {
         return true;
     }
     if (!CheckEnabled(error)) {
@@ -156,7 +161,8 @@ bool PrepareRowExternalTiers(const TPath& table, TTableDescription& description,
     }
     const auto database = table.GetDomainPathString();
     const auto& domain = table.DomainInfo();
-    if (static_cast<ui64>(ttl.TiersSize()) > domain->GetSchemeLimits().GetMaxTieringRules()) {
+    const auto ruleLimit = domain->GetSchemeLimits().GetMaxTieringRules();
+    if (static_cast<ui64>(ttl.TiersSize()) > ruleLimit || static_cast<ui64>(policy.RulesSize()) > ruleLimit) {
         error = "Too many TTL rules";
         return false;
     }
@@ -181,17 +187,12 @@ bool PrepareRowExternalTiers(const TPath& table, TTableDescription& description,
     const size_t firstNew = config.TiersSize();
     TPartitionConfig additions;
     THashMap<TString, TPathId> bindings;
-    for (auto& action : *description.MutableTTLSettings()->MutableEnabled()->MutableTiers()) {
-        if (!action.HasEvictToExternalStorage()) {
-            continue;
-        }
-        auto& target = *action.MutableEvictToExternalStorage();
-        if (target.GetStorage().empty() || target.HasObjectKeyPrefix()) {
-            error = "Specify the external data source and put the key prefix in its LOCATION";
+    auto bindSource = [&](TString& path, bool allowRepeated) {
+        if (path.empty()) {
+            error = "Missing external data source for row tier";
             return false;
         }
-        const TString absolute = target.GetStorage().StartsWith("/") ? target.GetStorage()
-            : database + "/" + target.GetStorage();
+        const TString absolute = path.StartsWith("/") ? path : database + "/" + path;
         const auto source = TPath::Resolve(absolute, context.SS);
         const auto check = source.Check();
         check.NotEmpty().IsResolved().IsAtLocalSchemeShard().NotUnderDomainUpgrade()
@@ -203,10 +204,14 @@ bool PrepareRowExternalTiers(const TPath& table, TTableDescription& description,
         if (!CheckAccess(source, NACLib::SelectRow | NACLib::UpdateRow, context, error)) {
             return false;
         }
-        target.SetStorage(source.PathString());
+        path = source.PathString();
         const auto id = source.Base()->PathId;
-        const TString name = ExternalTierName(target.GetStorage());
+        const TString name = ExternalTierName(path);
         if (!bindings.emplace(name, id).second) {
+            if (allowRepeated) {
+                // Multiple absolute ranges may share a single EDS.
+                return true;
+            }
             error = "Duplicate external data source in row table TTL";
             return false;
         }
@@ -224,7 +229,7 @@ bool PrepareRowExternalTiers(const TPath& table, TTableDescription& description,
                 error = "Conflicting external tier binding";
                 return false;
             }
-            continue;
+            return true;
         }
 
         TRowTierStorage route{poolName, groupName, hot->GetName(), database, {}};
@@ -245,6 +250,50 @@ bool PrepareRowExternalTiers(const TPath& table, TTableDescription& description,
         for (auto* destination : {storage->MutableData(), storage->MutableExternal()}) {
             destination->SetPreferredPoolKind(poolName);
             destination->SetAllowOtherKinds(false);
+        }
+        return true;
+    };
+    if (externalActions) {
+        for (auto& action : *description.MutableTTLSettings()->MutableEnabled()->MutableTiers()) {
+            if (!action.HasEvictToExternalStorage()) {
+                continue;
+            }
+            auto& target = *action.MutableEvictToExternalStorage();
+            if (target.HasObjectKeyPrefix()) {
+                error = "Specify the external data source and put the key prefix in its LOCATION";
+                return false;
+            }
+            if (!bindSource(*target.MutableStorage(), /*allowRepeated*/ false)) {
+                return false;
+            }
+        }
+    }
+    if (externalRanges) {
+        // Relative and absolute paths can name the same source. Group its ranges
+        // after resolving the path so overlap checks see one destination.
+        auto* rules = config.MutableTieringPolicy()->MutableRules();
+        THashMap<TString, int> bySource;
+        int kept = 0;
+        for (int i = 0; i < rules->size(); ++i) {
+            auto& rule = *rules->Mutable(i);
+            if (rule.HasExternalDataSource()) {
+                if (rule.HasTierName() || rule.HasTierId() || !rule.RangesSize()) {
+                    error = "An external tier rule needs ranges and exactly one destination";
+                    return false;
+                }
+                if (!bindSource(*rule.MutableExternalDataSource(), /*allowRepeated*/ true)) {
+                    return false;
+                }
+                const auto [it, inserted] = bySource.try_emplace(rule.GetExternalDataSource(), kept);
+                if (!inserted) {
+                    rules->Mutable(it->second)->MutableRanges()->MergeFrom(rule.GetRanges());
+                    continue;
+                }
+            }
+            rules->SwapElements(kept++, i);
+        }
+        if (kept != rules->size()) {
+            rules->DeleteSubrange(kept, rules->size() - kept);
         }
     }
     if (!TPartitionConfigMerger::ApplyChangesInTiers(config, additions, AppData(),

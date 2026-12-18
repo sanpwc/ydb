@@ -1,6 +1,8 @@
 #include "operation_queue_timer.h"
 
 #include <ydb/core/cms/console/console.h>
+#include <ydb/core/tablet_flat/flat_ops_compact.h>
+#include <ydb/core/tablet_flat/flat_scan_events.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/testlib/actors/block_events.h>
@@ -1877,6 +1879,61 @@ Y_UNIT_TEST_SUITE(TSchemeshardForcedCompactionTest) {
             TestGetCompaction(runtime, compactionId, "/MyRoot").GetForcedCompaction().GetState(),
             Ydb::Table::CompactState::STATE_DONE
         );
+    }
+
+    Y_UNIT_TEST(ForcedCompactionCoolsSinglePartWithoutNewWrites) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        Setup(runtime, env);
+        runtime.GetAppData().FeatureFlags.SetEnableDataTiering(true);
+        ui64 txId = 1000;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Simple"
+            Columns { Name: "key" Type: "Uint64" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+            PartitionConfig { Tiers { Family { Name: "cold" Id: 42 } } }
+            TTLSettings { Enabled {
+                ColumnName: "key"
+                ColumnUnit: UNIT_SECONDS
+                Tiers { ApplyAfterSeconds: 60 MoveToTier { TierName: "cold" } }
+            } }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto info = GetPathInfo(runtime, "/MyRoot/Simple");
+        const ui64 key = runtime.GetCurrentTime().Seconds();
+        WriteData(runtime, "Simple", key, key + 1, info.Shards.at(0));
+
+        TVector<ui32> outputTiers;
+        auto observer = runtime.AddObserver<NTabletFlatExecutor::NOps::TEvResult>([&](auto& ev) {
+            const auto* compact = dynamic_cast<const NTabletFlatExecutor::TProdCompact*>(ev->Get()->Result.Get());
+            if (!compact || !compact->Params || compact->Params->Table != info.UserTable.GetLocalId()
+                    || compact->Params->Mode != NTable::TCompactionParams::EMode::TierAware) {
+                return;
+            }
+            UNIT_ASSERT(compact->Success);
+            UNIT_ASSERT(compact->Params->Tiering->ApplyTieringPolicy);
+            UNIT_ASSERT(ev->Get()->Subset->Frozen.empty());
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Subset->Flatten.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(compact->Results.size(), 1);
+            outputTiers.push_back(compact->Params->Tiering->OutputTiers.at(compact->Results.front().OutputId));
+        });
+        const auto compact = [&] {
+            TestCompact(runtime, ++txId, "/MyRoot", "/MyRoot/Simple");
+            env.SimulateSleep(runtime, TDuration::Seconds(1));
+            UNIT_ASSERT_VALUES_EQUAL(TestGetCompaction(runtime, txId, "/MyRoot").GetForcedCompaction().GetState(),
+                Ydb::Table::CompactState::STATE_DONE);
+        };
+        compact();
+        UNIT_ASSERT_VALUES_EQUAL(outputTiers.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(outputTiers.front(), 0);
+
+        // The threshold alone does not schedule another scan. A manual request must reevaluate the disk part.
+        env.SimulateSleep(runtime, TDuration::Minutes(2));
+        UNIT_ASSERT_VALUES_EQUAL(outputTiers.size(), 1);
+        compact();
+        UNIT_ASSERT_VALUES_EQUAL(outputTiers.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(outputTiers.back(), 42);
     }
 
     Y_UNIT_TEST(SchemeshardShouldCompactIndexImplTable) {

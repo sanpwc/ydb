@@ -345,6 +345,10 @@ NOperationQueue::EStartStatus TSchemeShard::StartForcedCompaction(const TShardId
         }
         request->Record.SetCascade((*info)->Cascade);
         request->Record.SetTxId((*info)->Id);
+    } else if (const auto* table = Tables.FindPtr(pathId);
+            table && (*table)->PartitionConfig().HasTieringPolicy() && AppData()->FeatureFlags.GetEnableDataTiering()) {
+        // Even a single part may contain rows that aged into another tier since its last compaction.
+        request->Record.SetCompactSinglePartedShards(true);
     }
 
     PipeClientCache->Send(

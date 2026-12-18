@@ -20,9 +20,11 @@ TKikimrSettings S3TierSettings(bool enableDataTiering) {
     // Exercise the real BlobDepot proxy with an in-memory PDisk.
     settings.SetStorage(NFake::TStorage{}).SetUseRealThreads(false).SetWithSampleTables(false);
     settings.FeatureFlags.SetEnableDataTiering(enableDataTiering);
+    settings.FeatureFlags.SetEnableForcedCompactions(true);
     settings.FeatureFlags.SetEnableBackgroundCompaction(false);
     settings.FeatureFlags.SetEnableExternalDataSources(true);
     settings.AppConfig.MutableQueryServiceConfig()->AddAvailableExternalDataSources("ObjectStorage");
+    settings.AppConfig.MutableTableServiceConfig()->SetEnableNewYqlParser(false);
     // The restarted DataShard must fetch the payload from storage.
     settings.AppConfig.MutableSharedCacheConfig()->SetMemoryLimit(0);
     return settings;
@@ -126,6 +128,19 @@ public:
         UNIT_ASSERT_UNEQUAL(ResolveTablet(Runtime(), shard), previous);
     }
 
+    void CompactViaSql(ui64 shard) {
+        std::optional<NKikimrTxDataShard::TEvCompactTableResult> reply;
+        auto observer = Runtime().AddObserver<TEvDataShard::TEvCompactTableResult>([&](const auto& ev) {
+            if (ev->Get()->Record.GetTabletId() == shard) {
+                reply = ev->Get()->Record;
+            }
+        });
+        Exec("ALTER TABLE documents COMPACT;");
+        Runtime().WaitFor("forced compaction", [&] { return reply.has_value(); }, TDuration::Seconds(60));
+        UNIT_ASSERT_VALUES_EQUAL_C(reply->GetStatus(), NKikimrTxDataShard::TEvCompactTableResult::OK,
+            reply->ShortDebugString());
+    }
+
 private:
     NYdb::NQuery::TExecuteQueryResult Execute(const TString& sql) {
         return Runner.RunCall([&] {
@@ -159,6 +174,76 @@ constexpr const char* SetCooling = R"(
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpSchemeS3Tiers) {
+    Y_UNIT_TEST_TWIN(CompactSinglePartThroughLocalTierToS3, Absolute) {
+        TS3TierFixture test(S3TierSettings(true));
+        if constexpr (Absolute) {
+            test.Exec(R"(
+                CREATE TABLE documents (
+                    id Uint64 NOT NULL, created_at Timestamp NOT NULL, payload String NOT NULL,
+                    PRIMARY KEY (id), TIER cold ()
+                ) WITH (TTL =
+                    RANGE(Date("1970-01-02"), Date("1970-01-03")) TO cold ON created_at,
+                    RANGE(Date("1970-01-01"), Date("1970-01-02")) TO EXTERNAL DATA SOURCE `archive_eds` ON created_at
+                );
+            )");
+        } else {
+            test.Exec(CreateDocuments);
+            test.Exec("ALTER TABLE documents ADD TIER cold ();");
+            test.Exec(R"(ALTER TABLE documents ALTER TIER cold SET COMPRESSION "lz4";)");
+            test.Exec(R"(
+                ALTER TABLE documents SET (TTL =
+                    Interval("PT1S") TO cold ON created_at,
+                    Interval("PT2S") TO EXTERNAL DATA SOURCE `archive_eds` ON created_at
+                );
+            )");
+        }
+        const auto config = test.Describe("/Root/documents").GetPartitionConfig();
+        UNIT_ASSERT_VALUES_EQUAL(config.TiersSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(0).GetFamily().GetName(), "cold");
+        UNIT_ASSERT(config.GetTiers(1).HasExternalDataSourceId());
+        const auto& policy = config.GetTieringPolicy();
+        UNIT_ASSERT_VALUES_EQUAL(policy.RulesSize(), 2);
+        const auto& external = policy.GetRules(Absolute ? 1 : 0);
+        UNIT_ASSERT_VALUES_EQUAL(external.GetTierId(), config.GetTiers(1).GetFamily().GetId());
+        UNIT_ASSERT(!external.HasExternalDataSource());
+        test.Reject("ALTER TABLE documents RESET (TTL);");
+
+        test.Exec(R"(
+            UPSERT INTO documents (id, created_at, payload) VALUES
+                (1u, Timestamp("1970-01-01T00:00:01Z"), "archived");
+        )");
+        test.Runtime().SimulateSleep(TDuration::Seconds(5));
+        // TAC moves one tier at a time. The second pass has one disk part and no new writes.
+        const ui64 shard = test.Compact();
+        UNIT_ASSERT(test.Objects().empty());
+        test.CompactViaSql(shard);
+        UNIT_ASSERT(!test.Objects().empty());
+        const auto reads = test.ReadCount();
+        test.Reboot(shard);
+        auto result = test.Exec("SELECT id, payload FROM documents;");
+        CompareYson(R"([[1u;"archived"]])", NYdb::FormatResultSetYson(result.GetResultSet(0)));
+        UNIT_ASSERT(test.ReadCount() > reads);
+    }
+
+    Y_UNIT_TEST(AlterGroupsRangesByResolvedSource) {
+        TS3TierFixture test(S3TierSettings(true));
+        test.Exec(CreateDocuments);
+        test.Exec(R"(
+            ALTER TABLE documents SET (TTL =
+                RANGE(Date("1970-01-01"), Date("1970-01-03")) TO EXTERNAL DATA SOURCE `archive_eds`,
+                RANGE(Date("1970-01-02"), Date("1970-01-04")) TO EXTERNAL DATA SOURCE `/Root/archive_eds` ON created_at
+            );
+        )");
+        const auto config = test.Describe("/Root/documents").GetPartitionConfig();
+        UNIT_ASSERT_VALUES_EQUAL(config.TiersSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetTieringPolicy().RulesSize(), 1);
+        const auto& rule = config.GetTieringPolicy().GetRules(0);
+        UNIT_ASSERT_VALUES_EQUAL(rule.GetTierId(), config.GetTiers(0).GetFamily().GetId());
+        UNIT_ASSERT_VALUES_EQUAL(rule.RangesSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(rule.GetRanges(0).GetFrom().GetAbsoluteMicros(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(rule.GetRanges(1).GetTo().GetAbsoluteMicros(), TDuration::Days(3).MicroSeconds());
+    }
+
     Y_UNIT_TEST(AlterCompactsToExternalDataSourceAndReadsAfterRestart) {
         TS3TierFixture test(S3TierSettings(true));
         test.Exec(CreateDocuments);

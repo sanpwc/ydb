@@ -2425,7 +2425,7 @@ private:
                 TString error;
 
                 YQL_ENSURE(setting.Value().Maybe<TCoNameValueTupleList>());
-                if (!TTtlSettings::TryParse(setting.Value().Cast<TCoNameValueTupleList>(), ttlSettings, error)) {
+                if (!TTtlSettings::TryParse(setting.Value().Cast<TCoNameValueTupleList>(), meta->StoreType, ttlSettings, error)) {
                     ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
                         TStringBuilder() << "Invalid TTL settings: " << error));
                     return TStatus::Error;

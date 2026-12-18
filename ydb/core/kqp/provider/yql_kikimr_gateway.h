@@ -559,6 +559,11 @@ struct TTier : TDataPlacementSettings {
     TMaybe<bool> GroupIndexesInDescriptor;
 };
 
+enum class EStoreType : ui32 {
+    Row = 0,
+    Column = 1
+};
+
 struct TTtlSettings {
     enum class EUnit: ui32 {
         Seconds = 1,
@@ -571,13 +576,16 @@ struct TTtlSettings {
         TDuration ApplyAfter;
         std::optional<TString> StorageName;
         std::optional<TString> ObjectKeyPrefix;
+        std::optional<TString> TierName;
+        std::optional<std::pair<i64, i64>> AbsoluteRange;
     };
 
     TString ColumnName;
     TMaybe<EUnit> ColumnUnit;
     std::vector<TTier> Tiers;
 
-    static bool TryParse(const NNodes::TCoNameValueTupleList& node, TTtlSettings& settings, TString& error);
+    static bool TryParse(const NNodes::TCoNameValueTupleList& node, EStoreType storeType,
+                         TTtlSettings& settings, TString& error);
 };
 
 struct TTableSettings {
@@ -888,12 +896,6 @@ bool GetTopicMeteringModeFromString(const TString& meteringMode,
                                                         Ydb::Topic::MeteringMode& result);
 TVector<Ydb::Topic::Codec> GetTopicCodecsFromString(const TStringBuf& codecsStr);
 bool GetTopicAutoPartitioningStrategyFromString(const TString& strategy, Ydb::Topic::AutoPartitioningStrategy& result);
-
-
-enum class EStoreType : ui32 {
-    Row = 0,
-    Column = 1
-};
 
 
 struct TKikimrTableMetadata;
