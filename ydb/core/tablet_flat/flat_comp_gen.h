@@ -225,6 +225,7 @@ namespace NCompGen {
         };
 
         struct TPartAggregator;
+        struct TTierMetrics;
         struct TExtraState;
 
         struct TTierCompaction {
@@ -295,6 +296,7 @@ namespace NCompGen {
         ui32 UpliftTierLevel(ui32 tierId, TEpoch epoch, const TStats& outputStats,
             ui32 preferredLevel) const;
 
+        void ConfigureTiers();
         void UpdateStats();
         void UpdateOverload();
 
@@ -317,6 +319,7 @@ namespace NCompGen {
         TIntrusiveConstPtr<TCompactionPolicy> Policy;
 
         bool TierManaged = false;
+        THolder<TTierMetrics> TierMetrics;
         bool ReservationModeChangePending = false;
         THashMap<ui32, TTierCompaction> TierCompactions;
         // Blocked generations retry after the reservation set changes.

@@ -53,10 +53,11 @@ namespace NTabletFlatExecutor {
 
         }
 
-        static THolder<NTable::TCompactionResult> MakeCompactionResult(const TResults& results) {
+        THolder<NTable::TCompactionResult> MakeCompactionResult() const {
             auto result = MakeHolder<NTable::TCompactionResult>(
-                results ? results.front().Part.Epoch() : NTable::TEpoch::Max(), results.size());
-            for (const auto& output : results) {
+                Results ? Results.front().Part.Epoch() : NTable::TEpoch::Max(), Results.size());
+            result->TierKeys = TierKeys;
+            for (const auto& output : Results) {
                 result->Parts.emplace_back(output.Part);
                 Y_ENSURE(result->PartOutputIds.emplace(output.Part->Label, output.OutputId).second);
             }
@@ -67,6 +68,7 @@ namespace NTabletFlatExecutor {
         std::exception_ptr Exception;
         ui32 Step = Max<ui32>();
         TResults Results;
+        NTable::TTierKeyCounts TierKeys;
         TVector<TIntrusiveConstPtr<NTable::TTxStatusPart>> TxStatus;
         THolder<NTable::TCompactionParams> Params;
         TVector<ui32> YellowMoveChannels;
@@ -884,6 +886,14 @@ namespace NTabletFlatExecutor {
                 }
                 if (Outputs.HasActiveKey()) {
                     written = Outputs.EndKey();
+                    // Count each emitted key once, regardless of its MVCC history and deltas.
+                    if (written) {
+                        if (KeyMoved) {
+                            ++TierKeys.Moved;
+                        } else {
+                            ++TierKeys.Stayed;
+                        }
+                    }
                 }
                 PendingKey = TOwnedCellVec();
                 PendingKeyActive = false;
@@ -904,8 +914,9 @@ namespace NTabletFlatExecutor {
         {
             Y_ENSURE(PendingKeyActive && !Outputs.HasActiveKey(), "Unexpected compaction writer selection");
             Y_ENSURE(sourceTier || !Conf->Params->Context, "Missing compaction source placement");
-            Outputs.BeginKey({PendingKey.data(), PendingKey.size()}, row,
-                sourceTier.value_or(Conf->Params->TierId));
+            const ui32 source = sourceTier.value_or(Conf->Params->TierId);
+            const ui32 destination = Outputs.BeginKey({PendingKey.data(), PendingKey.size()}, row, source);
+            KeyMoved = destination != source;
             if (PendingLockMode != ELockMode::None) {
                 Outputs.AddKeyLock(PendingLockMode, PendingLockTxId);
                 PendingLockMode = ELockMode::None;
@@ -1004,6 +1015,8 @@ namespace NTabletFlatExecutor {
 
             if (fail) {
                 Results.clear(); /* shouldn't sent w/o fixation in bs */
+            } else {
+                prod->TierKeys = TierKeys;
             }
 
             for (auto &result : Results) {
@@ -1261,6 +1274,7 @@ namespace NTabletFlatExecutor {
         TCompactionOutputs Outputs;
 
         NTable::TWriteStats WriteStats;
+        NTable::TTierKeyCounts TierKeys;
         TVector<TCompactionOutputs::TResult> Results;
         TVector<TIntrusiveConstPtr<NTable::TTxStatusPart>> TxStatus;
         const NScheme::TTypeRegistry * Registry = nullptr;
@@ -1282,6 +1296,7 @@ namespace NTabletFlatExecutor {
         THashMap<TLogoBlobID, ui32> SourceTiers;
         TOwnedCellVec PendingKey;
         bool PendingKeyActive = false;
+        bool KeyMoved = false;
         std::optional<ui32> CurrentSourceTier;
         std::optional<ui32> FallbackSourceTier;
         ELockMode PendingLockMode = ELockMode::None;

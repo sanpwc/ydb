@@ -5,6 +5,7 @@
 #include <ydb/core/tablet_flat/test/libs/rows/layout.h>
 #include <ydb/core/tablet_flat/test/libs/table/test_writer.h>
 
+#include <library/cpp/monlib/dynamic_counters/counters.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/generic/map.h>
 #include <util/string/builder.h>
@@ -191,6 +192,10 @@ namespace {
         { }
 
         ui64 OwnerTabletId() const override { return 123; }
+        ::NMonitoring::TDynamicCounterPtr GetTieringCounters(ui32 table) const override {
+            UNIT_ASSERT_VALUES_EQUAL(table, TableId);
+            return Counters;
+        }
         const TScheme& DatabaseScheme() override { return F.Scheme; }
         TIntrusiveConstPtr<TRowScheme> RowScheme(ui32 table) const override {
             UNIT_ASSERT_VALUES_EQUAL(table, TableId);
@@ -270,13 +275,14 @@ namespace {
         }
 
         TCompactionChanges Complete(NCompGen::TGenCompactionStrategy& strategy,
-                TControlledBroker& broker, ui64 id, TVector<ui32> outputTiers) {
+                TControlledBroker& broker, ui64 id, TVector<ui32> outputTiers, TTierKeyCounts keys) {
             auto it = Started.find(id);
             UNIT_ASSERT(it != Started.end());
             auto params = std::move(it->second);
             Started.erase(it);
             const TEpoch epoch = params->Context->OutputEpoch;
             auto result = MakeHolder<TCompactionResult>(epoch, outputTiers.size());
+            result->TierKeys = keys;
             ui32 key = 100;
             for (ui32 tier : outputTiers) {
                 auto output = F.MakePart(epoch.ToProto(), key++);
@@ -321,6 +327,7 @@ namespace {
         }
 
         TFixture& F;
+        ::NMonitoring::TDynamicCounterPtr Counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
         bool Enabled = false;
         NCompGen::TGenCompactionStrategy* Strategy = nullptr;
         std::optional<TEpoch> MemoryEpoch;
@@ -363,7 +370,21 @@ namespace {
         }
 
         TCompactionChanges Complete(ui64 id, TVector<ui32> tiers) {
-            return Backend.Complete(*Strategy, Broker, id, std::move(tiers));
+            return Complete(id, std::move(tiers), {});
+        }
+
+        TCompactionChanges Complete(ui64 id, TVector<ui32> tiers, TTierKeyCounts keys) {
+            return Backend.Complete(*Strategy, Broker, id, std::move(tiers), keys);
+        }
+
+        void CheckTierSize(ui32 tier, ui64 bytes, ui64 keys) const {
+            const auto group = Backend.Counters->FindSubgroup("tier", ToString(tier));
+            UNIT_ASSERT(group);
+            const auto size = group->FindCounter("TierSizeBytes");
+            const auto count = group->FindCounter("TierKeys");
+            UNIT_ASSERT(size && count);
+            UNIT_ASSERT_VALUES_EQUAL(size->Val(), bytes);
+            UNIT_ASSERT_VALUES_EQUAL(count->Val(), keys);
         }
 
         void Cancel(ui64 id) {
@@ -630,6 +651,55 @@ Y_UNIT_TEST_SUITE(TTieringCompactionPreparation) {
 }
 
 Y_UNIT_TEST_SUITE(TTieringCompactionStrategy) {
+
+    Y_UNIT_TEST(TierSizesCountRepeatedKeysAcrossGenerationsAndFinalParts) {
+        TStrategyFixture f;
+        const auto hot = f.AddPart(60, 1);
+        const auto hotFinal = f.AddPart(50, f.Policy->GetFinalLevel(0));
+        const auto cold = f.AddPart(40, 3);
+        const auto older = f.AddPart(30, 4);
+        const auto coldFinal = f.AddPart(20, f.Policy->GetFinalLevel(ColdTier));
+        f.Start();
+
+        f.CheckTierSize(0, hot->BackingSize() + hotFinal->BackingSize(), 2);
+        f.CheckTierSize(ColdTier, cold->BackingSize() + older->BackingSize() + coldFinal->BackingSize(), 3);
+        f.CheckTierSize(ArchiveTier, 0, 0);
+    }
+
+    Y_UNIT_TEST(TierCompactionCountersExpireDuringIdleTicks) {
+        TStrategyFixture f;
+        f.Backend.Enabled = true;
+        f.AddPart(10, 1);
+        f.AddPart(20, 1, 2);
+        f.Policy->Generations[0].ForceCountToCompact = 2;
+        f.Policy->Generations[2].ForceCountToCompact = 1;
+        f.Start();
+
+        const auto moved = f.Backend.Counters->FindCounter("TACKeysMoved24h");
+        const auto stayed = f.Backend.Counters->FindCounter("TACKeysStayed24h");
+        UNIT_ASSERT(moved && stayed);
+        f.Cancel(f.RunPending());
+        UNIT_ASSERT_VALUES_EQUAL(moved->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(stayed->Val(), 0);
+        f.Complete(f.RunPending(), {ColdTier, ColdTier}, {.Moved = 2});
+        UNIT_ASSERT_VALUES_EQUAL(moved->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(stayed->Val(), 0);
+        f.CheckTierSize(0, 0, 0);
+        f.CheckTierSize(ColdTier, f.Strategy->GetBackingSize(), 2);
+
+        f.Time.Move(f.Now + TDuration::Hours(12));
+        f.Complete(f.RunPending(), {ColdTier, ArchiveTier}, {.Moved = 1, .Stayed = 1});
+        UNIT_ASSERT_VALUES_EQUAL(moved->Val(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(stayed->Val(), 1);
+        f.Time.Move(f.Now + TDuration::Hours(24));
+        f.Strategy->UpdateCompactions();
+        UNIT_ASSERT_VALUES_EQUAL(moved->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(stayed->Val(), 1);
+        f.Time.Move(f.Now + TDuration::Hours(36));
+        f.Strategy->UpdateCompactions();
+        UNIT_ASSERT_VALUES_EQUAL(moved->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(stayed->Val(), 0);
+    }
 
     Y_UNIT_TEST(RestoresOverlappingEpochsInDifferentTiers) {
         TStrategyFixture f;

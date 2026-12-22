@@ -4121,7 +4121,7 @@ void TExecutor::Handle(NOps::TEvResult *ops, TProdCompact *msg, bool cancelled) 
 
     const bool abandoned = cancelled || !currentTable;
 
-    TProdCompact::TResults results = std::move(msg->Results);
+    auto& results = msg->Results;
     TVector<TIntrusiveConstPtr<NTable::TTxStatusPart>> newTxStatus = std::move(msg->TxStatus);
 
     if (auto logl = Logger->Log(msg->Success ? ELnLev::Info : ELnLev::Error)) {
@@ -4292,7 +4292,7 @@ void TExecutor::Handle(NOps::TEvResult *ops, TProdCompact *msg, bool cancelled) 
 
     // We have applied all effects, time to notify compaction of completion
 
-    auto compactionResult = TProdCompact::MakeCompactionResult(results);
+    auto compactionResult = msg->MakeCompactionResult();
 
     const auto logicResult = CompactionLogic->CompleteCompaction(
         ops->Serial,
@@ -5282,6 +5282,13 @@ NWilson::TTraceId TTransactionWaitPad::GetWaitingTraceId() const {
 ui64 TExecutor::OwnerTabletId() const
 {
     return Owner->TabletID();
+}
+
+::NMonitoring::TDynamicCounterPtr TExecutor::GetTieringCounters(ui32 table) const
+{
+    return GetServiceCounters(AppData()->Counters, "data_tiering")
+        ->GetSubgroup("tablet", ToString(OwnerTabletId()))
+        ->GetSubgroup("table", ToString(table));
 }
 
 const NTable::TScheme& TExecutor::DatabaseScheme()

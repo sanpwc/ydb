@@ -690,6 +690,7 @@ class TExecutor
     // ICompactionBackend API
 
     ui64 OwnerTabletId() const override;
+    ::NMonitoring::TDynamicCounterPtr GetTieringCounters(ui32 table) const override;
     const NTable::TScheme& DatabaseScheme() override;
     TIntrusiveConstPtr<NTable::TRowScheme> RowScheme(ui32 table) const override;
     const NTable::TScheme::TTableInfo* TableScheme(ui32 table) override;

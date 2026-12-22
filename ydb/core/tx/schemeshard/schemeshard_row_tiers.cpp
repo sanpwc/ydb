@@ -24,7 +24,7 @@ bool ParseStorage(const TExternalDataSourceInfo& source, TS3Settings& settings, 
     // the rest is a prefix. Never let the SDK silently normalize a different key.
     using TUri = NUri::TUri;
     TUri uri;
-    if (uri.ParseAbsUri(source.Location) != TUri::ParsedOK ||
+    if (uri.ParseAbsUri(source.Location, TUri::FeaturesDefaultOrSchemeKnown) != TUri::ParsedOK ||
         (uri.GetScheme() != TUri::SchemeHTTP && uri.GetScheme() != TUri::SchemeHTTPS) ||
         uri.GetHost().empty() || (uri.GetFieldMask() & (TUri::FlagUser | TUri::FlagPass |
             TUri::FlagQuery | TUri::FlagFrag | TUri::FlagHashBang))) {

@@ -8,6 +8,7 @@
 #include "flat_table_subset.h"
 #include "flat_dbase_scheme.h"
 #include <ydb/core/base/memory_controller_iface.h>
+#include <library/cpp/monlib/dynamic_counters/counters.h>
 
 namespace NKikimr {
 namespace NTable {
@@ -87,6 +88,12 @@ namespace NTable {
         THolder<NPage::ISplitKeys> SplitKeys;
     };
 
+    // Per TAC, count each output key against the source tier used for routing.
+    struct TTierKeyCounts {
+        ui64 Moved = 0;
+        ui64 Stayed = 0;
+    };
+
     /**
      * Compaction result returned on successful compaction
      */
@@ -99,6 +106,7 @@ namespace NTable {
 
         // Configured output id for each resulting part (not an LSM level or tier id).
         THashMap<TLogoBlobID, ui32> PartOutputIds;
+        TTierKeyCounts TierKeys;
 
         // Convenience constructor for single-output compactions with output id 0.
         // Other output ids require the parts-count overload and explicit PartOutputIds.
@@ -189,6 +197,10 @@ namespace NTable {
          * Returns tablet id of the backend owner
          */
         virtual ui64 OwnerTabletId() const = 0;
+
+        virtual ::NMonitoring::TDynamicCounterPtr GetTieringCounters(ui32 /*table*/) const {
+            return {};
+        }
 
         /**
          * Returns schema of the entire database

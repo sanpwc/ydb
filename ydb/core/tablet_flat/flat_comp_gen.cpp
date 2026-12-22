@@ -3,6 +3,7 @@
 
 #include <library/cpp/monlib/service/pages/templates.h>
 #include <util/generic/cast.h>
+#include <util/generic/deque.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/set.h>
 
@@ -30,6 +31,71 @@ void TGenCompactionParams::Describe(IOutputStream& out) const {
 
     out << ", " << Parts.size() << " parts}";
 }
+
+struct TGenCompactionStrategy::TTierMetrics {
+    using TCounterPtr = ::NMonitoring::TDynamicCounters::TCounterPtr;
+
+    struct TTier {
+        TCounterPtr Bytes;
+        TCounterPtr Keys;
+        TStats Stats;
+    };
+
+    struct TBucket {
+        TInstant Start;
+        TTierKeyCounts Keys;
+    };
+
+    ::NMonitoring::TDynamicCounterPtr Group;
+    THashMap<ui32, TTier> Tiers;
+    TCounterPtr Moved;
+    TCounterPtr Stayed;
+    TDeque<TBucket> Window;
+    TTierKeyCounts Total;
+
+    explicit TTierMetrics(::NMonitoring::TDynamicCounterPtr group)
+        : Group(std::move(group))
+        , Moved(Group->GetExpiringCounter("TACKeysMoved24h"))
+        , Stayed(Group->GetExpiringCounter("TACKeysStayed24h"))
+    {
+        Moved->Set(0);
+        Stayed->Set(0);
+    }
+
+    void AddTier(ui32 tierId) {
+        auto [it, inserted] = Tiers.try_emplace(tierId);
+        if (inserted) {
+            auto group = Group->GetSubgroup("tier", ToString(tierId));
+            auto& tier = it->second;
+            tier.Bytes = group->GetExpiringCounter("TierSizeBytes");
+            tier.Keys = group->GetExpiringCounter("TierKeys");
+            tier.Bytes->Set(0);
+            tier.Keys->Set(0);
+        }
+    }
+
+    // Keep only minutes with published TAC output. The periodic compaction
+    // update also expires old buckets on tables that have become idle.
+    void UpdateWindow(TInstant now, TTierKeyCounts delta) {
+        while (!Window.empty() && Window.front().Start + TDuration::Days(1) <= now) {
+            Total.Moved -= Window.front().Keys.Moved;
+            Total.Stayed -= Window.front().Keys.Stayed;
+            Window.pop_front();
+        }
+        if (delta.Moved || delta.Stayed) {
+            const auto minute = TInstant::Minutes(now.Minutes());
+            if (Window.empty() || Window.back().Start < minute) {
+                Window.push_back({minute, {}});
+            }
+            Window.back().Keys.Moved += delta.Moved;
+            Window.back().Keys.Stayed += delta.Stayed;
+            Total.Moved += delta.Moved;
+            Total.Stayed += delta.Stayed;
+        }
+        Moved->Set(Total.Moved);
+        Stayed->Set(Total.Stayed);
+    }
+};
 
 struct TGenCompactionStrategy::TPartAggregator {
     TStats Stats;
@@ -209,6 +275,24 @@ TGenCompactionStrategy::~TGenCompactionStrategy()
 {
 }
 
+void TGenCompactionStrategy::ConfigureTiers() {
+    if (!TierManaged) {
+        TierMetrics.Reset();
+    } else if (!TierMetrics) {
+        if (auto group = Backend->GetTieringCounters(Table)) {
+            TierMetrics = MakeHolder<TTierMetrics>(std::move(group));
+        }
+    }
+    for (const ui32 tier : Policy->GetTierIds()) {
+        if (tier != 0) {
+            TierFinals.try_emplace(Policy->GetFinalLevel(tier));
+        }
+        if (TierMetrics) {
+            TierMetrics->AddTier(tier);
+        }
+    }
+}
+
 void TGenCompactionStrategy::Start(TCompactionState state) {
     Y_ENSURE(!Policy, "Strategy has already been started");
 
@@ -217,11 +301,7 @@ void TGenCompactionStrategy::Start(TCompactionState state) {
     Policy = scheme->CompactionPolicy;
     TierManaged = scheme->UsesTiering();
     Generations.resize(Policy->Generations.size());
-    for (const ui32 tier : Policy->GetTierIds()) {
-        if (tier != 0) {
-            TierFinals.try_emplace(Policy->GetFinalLevel(tier));
-        }
-    }
+    ConfigureTiers();
 
     for (auto& partView : Backend->TableParts(Table)) {
         auto label = partView->Label;
@@ -360,11 +440,7 @@ void TGenCompactionStrategy::ReflectSchema() {
     const bool resume = std::exchange(ReservationModeChangePending, false);
     Policy = scheme->CompactionPolicy;
     TierManaged = tierManaged;
-    for (const ui32 tier : Policy->GetTierIds()) {
-        if (tier != 0) {
-            TierFinals.try_emplace(Policy->GetFinalLevel(tier));
-        }
-    }
+    ConfigureTiers();
     Y_ENSURE(Generations.size() <= Policy->Generations.size(), "Cannot currently shrink the number of generations");
     Generations.resize(Policy->Generations.size());
 
@@ -458,6 +534,9 @@ ui64 TGenCompactionStrategy::GetBackingSize(ui64 ownerTabletId) {
 }
 
 void TGenCompactionStrategy::UpdateCompactions() {
+    if (TierMetrics) {
+        TierMetrics->UpdateWindow(Time->Now(), {});
+    }
     if (ReservationModeChangePending) {
         return;
     }
@@ -615,6 +694,9 @@ TCompactionChanges TGenCompactionStrategy::CompactionFinished(
 
     if (params->Tiering) {
         auto changes = FinishTierCompaction(compactionId, *params, *result);
+        if (TierMetrics && params->Mode == TCompactionParams::EMode::TierAware) {
+            TierMetrics->UpdateWindow(Time->Now(), result->TierKeys);
+        }
         FinishReservationModeChange();
         return changes;
     }
@@ -2318,21 +2400,39 @@ ui64 TGenCompactionStrategy::PrepareCompaction(
 void TGenCompactionStrategy::UpdateStats() {
     Stats.Reset();
     StatsPerTablet.clear();
-    for (const auto& gen : Generations) {
+    if (TierMetrics) {
+        for (auto& [id, tier] : TierMetrics->Tiers) {
+            tier.Stats.Reset();
+        }
+    }
+    for (ui32 index : xrange(Generations.size())) {
+        const auto& gen = Generations[index];
         Stats += gen.Stats;
+        if (TierMetrics) {
+            TierMetrics->Tiers.at(TierForLevel(index + 1)).Stats += gen.Stats;
+        }
         for (const auto& kv : gen.StatsPerTablet) {
             StatsPerTablet[kv.first] += kv.second;
         }
     }
-    for (const auto& part : FinalParts) {
-        Stats += part.Stats;
-        StatsPerTablet[part.Label.TabletID()] += part.Stats;
-    }
-    for (const auto& [level, final] : TierFinals) {
-        Y_UNUSED(level);
-        for (const auto& part : final.Parts) {
+    auto addFinalParts = [&](ui32 level, const auto& parts) {
+        auto* tierStats = TierMetrics ? &TierMetrics->Tiers.at(TierForLevel(level)).Stats : nullptr;
+        for (const auto& part : parts) {
             Stats += part.Stats;
             StatsPerTablet[part.Label.TabletID()] += part.Stats;
+            if (tierStats) {
+                *tierStats += part.Stats;
+            }
+        }
+    };
+    addFinalParts(255, FinalParts);
+    for (const auto& [level, final] : TierFinals) {
+        addFinalParts(level, final.Parts);
+    }
+    if (TierMetrics) {
+        for (const auto& [id, tier] : TierMetrics->Tiers) {
+            tier.Bytes->Set(tier.Stats.BackingSize);
+            tier.Keys->Set(tier.Stats.TotalRows);
         }
     }
 

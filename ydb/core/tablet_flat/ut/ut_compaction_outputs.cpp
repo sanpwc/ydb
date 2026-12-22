@@ -595,7 +595,7 @@ namespace {
         env.Complete();
         const auto& product = env.Product();
         UNIT_ASSERT(product.Success);
-        const auto result = TProdCompact::MakeCompactionResult(product.Results);
+        const auto result = product.MakeCompactionResult();
         THashSet<ui32> outputs;
         // Read data, indexes and outlined cells from the captured BS payloads,
         // without preloading the writer's cached data pages into this environment.
@@ -1432,6 +1432,8 @@ Y_UNIT_TEST_SUITE(TCompactionScanOutputsTest) {
             UNIT_ASSERT(!product.Success);
             UNIT_ASSERT(product.Results.empty());
             UNIT_ASSERT(product.TxStatus.empty());
+            UNIT_ASSERT_VALUES_EQUAL(product.TierKeys.Moved, 0);
+            UNIT_ASSERT_VALUES_EQUAL(product.TierKeys.Stayed, 0);
         }
     }
 
@@ -1454,7 +1456,9 @@ Y_UNIT_TEST_SUITE(TCompactionScanOutputsTest) {
 
         const auto& product = env.Product();
         UNIT_ASSERT(product.Success);
-        const auto result = TProdCompact::MakeCompactionResult(product.Results);
+        const auto result = product.MakeCompactionResult();
+        UNIT_ASSERT_VALUES_EQUAL(result->TierKeys.Moved, 1);
+        UNIT_ASSERT_VALUES_EQUAL(result->TierKeys.Stayed, 1);
         TWrittenPages pages;
         THashSet<ui32> keys;
         for (const auto& part : result->Parts) {
@@ -1500,7 +1504,9 @@ Y_UNIT_TEST_SUITE(TCompactionScanOutputsTest) {
 
         const auto& product = env.Product();
         UNIT_ASSERT(product.Success);
-        const auto result = TProdCompact::MakeCompactionResult(product.Results);
+        const auto result = product.MakeCompactionResult();
+        UNIT_ASSERT_VALUES_EQUAL(result->TierKeys.Moved, keyCount);
+        UNIT_ASSERT_VALUES_EQUAL(result->TierKeys.Stayed, 0);
         TWrittenPages pages;
         THashSet<ui32> keys;
         for (const auto& part : result->Parts) {
@@ -1550,7 +1556,9 @@ Y_UNIT_TEST_SUITE(TCompactionScanOutputsTest) {
 
         const auto& product = env.Product();
         UNIT_ASSERT(product.Success);
-        const auto result = TProdCompact::MakeCompactionResult(product.Results);
+        const auto result = product.MakeCompactionResult();
+        UNIT_ASSERT_VALUES_EQUAL(result->TierKeys.Moved, 0);
+        UNIT_ASSERT_VALUES_EQUAL(result->TierKeys.Stayed, 2);
         TWrittenPages pages;
         THashSet<ui32> keys;
         for (const auto& part : result->Parts) {
@@ -1598,7 +1606,7 @@ Y_UNIT_TEST_SUITE(TCompactionScanOutputsTest) {
 
         const auto& product = env.Product();
         UNIT_ASSERT(product.Success);
-        const auto result = TProdCompact::MakeCompactionResult(product.Results);
+        const auto result = product.MakeCompactionResult();
         TWrittenPages pages;
         THashSet<ui32> keys;
         for (const auto& part : result->Parts) {
@@ -1622,6 +1630,24 @@ Y_UNIT_TEST_SUITE(TCompactionScanOutputsTest) {
         UNIT_ASSERT_VALUES_EQUAL(keys.size(), 2);
     }
 
+    Y_UNIT_TEST(TierKeyCountsExcludeDroppedEraseMarkers) {
+        TCompactionScanEnv env;
+        auto input = TierScanInput();
+        const auto key = *NTest::TSchemedCookRow(*TierScanLayout()).Col(ui32(1));
+        input->Update(ERowOp::Erase, NTest::TRowTool(*TierScanLayout()).LookupKey(key),
+            {}, {}, {20, 1}, nullptr);
+        auto conf = TierScanConfig(input);
+        conf->Outputs[0].Layout.Final = true;
+        auto router = TierScanRouter(*conf);
+        env.Start(std::move(conf), input, std::move(router));
+        env.Complete();
+        const auto& product = env.Product();
+        UNIT_ASSERT(product.Success);
+        UNIT_ASSERT(product.Results.empty());
+        UNIT_ASSERT_VALUES_EQUAL(product.TierKeys.Moved, 0);
+        UNIT_ASSERT_VALUES_EQUAL(product.TierKeys.Stayed, 0);
+    }
+
     Y_UNIT_TEST(TierAwareScanMovesOnlyToTheAdjacentTier) {
         for (bool intermediate : {false, true}) {
             TCompactionScanEnv env;
@@ -1640,7 +1666,7 @@ Y_UNIT_TEST_SUITE(TCompactionScanOutputsTest) {
             env.Complete();
             const auto& product = env.Product();
             UNIT_ASSERT(product.Success);
-            const auto result = TProdCompact::MakeCompactionResult(product.Results);
+            const auto result = product.MakeCompactionResult();
             UNIT_ASSERT_VALUES_EQUAL(result->Parts.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(result->PartOutputIds.at(result->Parts.front()->Label), 31);
         }
@@ -1697,7 +1723,9 @@ Y_UNIT_TEST_SUITE(TCompactionScanOutputsTest) {
         UNIT_ASSERT(product.Success);
 
         // Exercise the same conversion used to deliver results to the strategy.
-        const auto result = TProdCompact::MakeCompactionResult(product.Results);
+        const auto result = product.MakeCompactionResult();
+        UNIT_ASSERT_VALUES_EQUAL(result->TierKeys.Moved, 0);
+        UNIT_ASSERT_VALUES_EQUAL(result->TierKeys.Stayed, 0);
         UNIT_ASSERT_VALUES_EQUAL(result->Epoch, input->Epoch);
         UNIT_ASSERT_VALUES_EQUAL(result->PartOutputIds.size(), result->Parts.size());
         THashMap<ui32, ui32> partsPerOutput;
@@ -1751,7 +1779,7 @@ Y_UNIT_TEST_SUITE(TCompactionScanOutputsTest) {
         env.Complete();
         const auto& product = env.Product();
         UNIT_ASSERT(product.Success);
-        const auto result = TProdCompact::MakeCompactionResult(product.Results);
+        const auto result = product.MakeCompactionResult();
         UNIT_ASSERT_VALUES_EQUAL(result->Parts.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(result->PartOutputIds.at(result->Parts[0]->Label), 31);
         UNIT_ASSERT_VALUES_EQUAL(product.TxStatus.size(), 1);
@@ -1867,7 +1895,7 @@ Y_UNIT_TEST_SUITE(TCompactionScanOutputsTest) {
         env.Complete();
         const auto& product = env.Product();
         UNIT_ASSERT(product.Success);
-        const auto result = TProdCompact::MakeCompactionResult(product.Results);
+        const auto result = product.MakeCompactionResult();
         UNIT_ASSERT_VALUES_EQUAL(result->Parts.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(result->PartOutputIds.at(result->Parts[0]->Label), 73);
         TWrittenPages pages;

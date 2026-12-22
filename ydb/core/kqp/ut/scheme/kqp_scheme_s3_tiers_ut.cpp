@@ -360,6 +360,27 @@ Y_UNIT_TEST_SUITE(KqpSchemeS3Tiers) {
         test.Exec("DROP EXTERNAL DATA SOURCE archive_eds;");
     }
 
+    Y_UNIT_TEST(AlterWithHttpsExternalSourceAndLocalTier) {
+        TS3TierFixture test(S3TierSettings(true));
+        test.Exec(CreateDocuments);
+        test.Exec("ALTER TABLE documents ADD TIER cold ();");
+        test.Exec(R"(
+            CREATE EXTERNAL DATA SOURCE archive WITH (
+                SOURCE_TYPE = "ObjectStorage", LOCATION = "https://s3.example.org/bucket/documents/", AUTH_METHOD = "NONE"
+            );
+        )");
+        test.Exec(R"(
+            ALTER TABLE documents SET (TTL =
+                Interval("P1D") TO cold ON created_at,
+                Interval("P3D") TO EXTERNAL DATA SOURCE `archive` ON created_at
+            );
+        )");
+        const auto config = test.Describe("/Root/documents").GetPartitionConfig();
+        UNIT_ASSERT_VALUES_EQUAL(config.TiersSize(), 2);
+        UNIT_ASSERT(config.GetTiers(1).HasExternalDataSourceId());
+        UNIT_ASSERT_VALUES_EQUAL(config.GetTieringPolicy().RulesSize(), 2);
+    }
+
     Y_UNIT_TEST(InvalidDestinationLeavesSchemaUnchanged) {
         TS3TierFixture test(S3TierSettings(true));
         test.Exec(CreateDocuments);
